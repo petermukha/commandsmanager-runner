@@ -30,7 +30,7 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("commandsmanager-runner", flag.ContinueOnError)
-	dir := flags.String("state-dir", "", "absolute path to the private state directory")
+	dir := flags.String("state-dir", "/var/lib/commandsmanager-runner", "absolute path to the private state directory")
 	dev := flags.Bool("dev", false, "use the local development API")
 	flags.Usage = func() {
 		fmt.Fprintln(flags.Output(), "Usage: commandsmanager-runner [options] <enroll|run|status|version|actions|history|reconcile>")
@@ -110,7 +110,7 @@ func run(ctx context.Context, args []string) error {
 			return printJSON(history)
 		}
 	case "actions":
-		return actions(state, args)
+		return actions(ctx, state, args)
 	case "reconcile":
 		options := flag.NewFlagSet("reconcile", flag.ContinueOnError)
 		job := options.String("job", "", "uncertain job ID after verifying process cleanup")
@@ -122,9 +122,9 @@ func run(ctx context.Context, args []string) error {
 	return errors.New("unknown command")
 }
 
-func actions(state *runner.State, args []string) error {
+func actions(ctx context.Context, state *runner.State, args []string) error {
 	if len(args) == 0 {
-		return errors.New("specify actions list, approve or revoke")
+		return errors.New("specify actions list, review, approve or revoke")
 	}
 	switch args[0] {
 	case "list":
@@ -136,6 +136,24 @@ func actions(state *runner.State, args []string) error {
 			return err
 		}
 		return printJSON(list)
+	case "review":
+		if os.Geteuid() == 0 {
+			return errors.New("review as the enrolled service user; use the installed cm-runner command")
+		}
+		flags := flag.NewFlagSet("actions review", flag.ContinueOnError)
+		shell := flags.String("shell", "sh", "shell for the displayed batch")
+		dir := flags.String("directory", "", "working directory (default: private work directory)")
+		timeout := flags.Int("timeout", 30, "execution timeout in seconds")
+		importPath := flags.String("import", "", "optional local YAML approval plan")
+		if err := parse(flags, args[1:]); err != nil {
+			return err
+		}
+		tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+		if err != nil {
+			return errors.New("action review requires an interactive terminal")
+		}
+		defer tty.Close()
+		return state.Review(ctx, runner.ReviewOptions{Shell: *shell, Directory: *dir, TimeoutSeconds: *timeout, Import: *importPath}, tty, tty)
 	case "approve":
 		options := flag.NewFlagSet("actions approve", flag.ContinueOnError)
 		action := options.String("action", "", "action ID")

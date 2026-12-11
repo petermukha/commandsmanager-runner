@@ -15,32 +15,43 @@ go mod verify
 
 The Unix `execution` package can be used independently of the service and its authorization logic. It inherits the caller environment when none is provided and removes Unix shell startup file variables. See [SECURITY.md](SECURITY.md) for the trust model.
 
-## Enrollment and service
+## Install and review
 
-Create a dedicated, unprivileged user and give it a private state directory with mode `0700`. Use a local filesystem that supports atomic rename, fsync, and file locks. Install the binary where this user can execute it. A workspace Owner issues an enrollment credential. As the service user, pass it through a protected file or pipe on standard input.
+Follow the [installation guide](docs/INSTALL.md) to install a pinned release, enroll and start the systemd service. Ask a workspace Owner to assign exact action revisions to your Runner. Review them in a terminal.
 
 ```sh
-commandsmanager-runner --state-dir /var/lib/commandsmanager-runner enroll \
-  --api https://api.example.com < /path/to/private/enrollment
-commandsmanager-runner --state-dir /var/lib/commandsmanager-runner status
-commandsmanager-runner --state-dir /var/lib/commandsmanager-runner run
+sudo cm-runner actions review
+sudo cm-runner actions list
+sudo cm-runner history
 ```
 
-Use the origin supplied by the workspace operator. Remove the enrollment file after use. An expired or lost enrollment response requires the Owner to revoke the old identity and issue a new credential. Enroll the replacement into a fresh state directory and preserve the old journal for reconciliation. The local development flag `--dev` uses only `http://127.0.0.1:8081` and requires separate enrollment and state.
+Review displays quoted script lines, the revision, effective user, shell, resolved working directory and timeout. Enter a comma-separated selection or type `all` for the displayed batch. Enter with no input cancels. Defaults are `/bin/sh`, a private working directory under the state directory and 30 seconds. Set `--shell`, `--directory` or `--timeout` on the review command to change those defaults. The approved copies are local and content-addressed. A changed or removed assignment blocks future cloud jobs. A new revision needs its own review.
 
-For systemd, review [the unit example](packaging/commandsmanager-runner.service), set the binary and state paths for your installation, and install it as a system unit. Provision and enroll the private directory before starting the unit. Use `systemctl daemon-reload` and `systemctl enable --now commandsmanager-runner` after installing the unit. Keep approved scripts in a location the service can read, such as a directory under `/srv`. Add writable application paths explicitly if an approved action needs them. Run `systemctl stop commandsmanager-runner` for a controlled shutdown.
+For repeatable settings, pass `--import /absolute/path/actions.yaml` to the same review command. Use this restricted YAML format with a service-readable file and absolute paths. Replace the example action ID and revision with the assigned values. Each script file must match the corresponding assigned draft byte for byte.
 
-## Local approvals
+```yaml
+actions:
+  - action: "0123456789abcdef0123456789abcdef"
+    revision: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    script: /srv/actions/check.sh
+    shell: sh
+    directory: /srv/actions
+    timeout: 30
+```
+
+Each entry needs all six fields. The parser accepts simple plain values and double-quoted strings. It rejects aliases, tags, directives, multiline values and unknown fields. Imported entries still require an explicit terminal decision.
+
+## Manual local approvals
 
 Obtain the workspace action ID and exact revision from the workspace operator. Review the local script and its dependencies as the administrator before approving it. The approval records the script's SHA-256 digest, shell, resolved working directory and timeout.
 
 ```sh
-commandsmanager-runner --state-dir /var/lib/commandsmanager-runner actions approve \
+sudo cm-runner actions approve \
   --action "$ACTION_ID" --revision "$REVISION" --script /srv/actions/check.sh \
   --shell sh --directory /srv/actions --timeout 30
-commandsmanager-runner --state-dir /var/lib/commandsmanager-runner actions list
-commandsmanager-runner --state-dir /var/lib/commandsmanager-runner actions revoke --action "$ACTION_ID"
-commandsmanager-runner --state-dir /var/lib/commandsmanager-runner history
+sudo cm-runner actions list
+sudo cm-runner actions revoke --action "$ACTION_ID"
+sudo cm-runner history
 ```
 
 Supported shells are `/bin/sh` and `/bin/bash` when installed. Use local UTF-8 scripts of at most 32 KiB. Changes to script bytes or settings require review and explicit reapproval. Revocation prevents a future launch. Use job cancellation or stop the service to end a running action. If an approval report includes a server revision that is no longer available, the Runner clears the server's reported list. Reconcile the stale local entries to restore discovery. The Runner never substitutes a newer revision.
@@ -52,7 +63,7 @@ The Runner stores its poll lease before requesting delivery. It records that aut
 After checking the host and the server's job history, stop the service and acknowledge the uncertainty locally:
 
 ```sh
-commandsmanager-runner --state-dir /var/lib/commandsmanager-runner reconcile --job "$JOB_ID"
+sudo cm-runner reconcile --job "$JOB_ID"
 ```
 
 Reconciliation records an unknown outcome and preserves the local veto against rerunning that job. Job history retains the most recent 20 results and their bounded local output. Preserve the journal and its job vetoes for the life of the identity. A crash can leave an unknown outcome between process launch and acknowledgement.
