@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/petermukha/commandsmanager-runner/execution"
@@ -152,6 +153,7 @@ type service struct {
 	api              *api
 	data             *journal
 	log              io.Writer
+	localSnapshot    []ActionRef
 	approvalSnapshot []ActionRef
 	nextApprovals    time.Time
 }
@@ -334,29 +336,61 @@ func (s *service) step(ctx context.Context) error {
 }
 
 func (s *service) publishApprovals(ctx context.Context) error {
-	list, err := s.state.Actions()
+	approvals, err := s.state.approvals()
 	if err != nil {
 		return durableError{errors.New("could not read local allowlist")}
 	}
-	refs := make([]ActionRef, 0, len(list))
-	for _, approval := range list {
-		if _, err := approval.program(s.data.WorkspaceID, approval.ActionRef); err == nil {
-			refs = append(refs, approval.ActionRef)
+	local := make([]ActionRef, 0, len(approvals))
+	for action, approval := range approvals {
+		ref := ActionRef{ActionID: action, Revision: approval.Revision}
+		if _, err := approval.program(s.data.WorkspaceID, ref); err == nil {
+			local = append(local, ref)
 		}
 	}
-	if time.Now().Before(s.nextApprovals) && slices.Equal(refs, s.approvalSnapshot) {
+	slices.SortFunc(local, func(a, b ActionRef) int { return strings.Compare(a.ActionID, b.ActionID) })
+	freshReport := time.Now().Before(s.nextApprovals)
+	if freshReport && slices.Equal(local, s.localSnapshot) {
 		return nil
 	}
-	err = s.api.approvals(ctx, refs)
-	if hasStatus(err, 404, 409) {
-		io.WriteString(s.log, "Approval report contains an unavailable revision. Clearing the remote report until local approvals are reconciled.\n")
-		err = s.api.approvals(ctx, []ActionRef{})
-	}
-	if err == nil {
+
+	for attempt := range 2 {
+		drafts, err := s.api.drafts(ctx)
+		if err != nil {
+			return err
+		}
+		current := make(map[ActionRef]bool, len(drafts))
+		for _, draft := range drafts {
+			if draft.Status != "stale" {
+				current[draft.ActionRef] = true
+			}
+		}
+		refs := make([]ActionRef, 0, len(drafts))
+		for _, ref := range local {
+			if current[ref] {
+				refs = append(refs, ref)
+			}
+		}
+		if attempt == 0 && freshReport && slices.Equal(refs, s.approvalSnapshot) {
+			s.localSnapshot = local
+			return nil
+		}
+		err = s.api.approvals(ctx, refs)
+		if hasStatus(err, 404, 409) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		s.localSnapshot = local
 		s.approvalSnapshot = refs
 		s.nextApprovals = time.Now().Add(time.Minute)
+		return nil
 	}
-	return err
+
+	// The catalog changed again. Keep the last accepted report and let the
+	// server check assignments for each job while we retry on the next poll.
+	io.WriteString(s.log, "Assigned actions changed during approval sync. Retrying on the next poll.\n")
+	return nil
 }
 
 func (s *service) program(job Job) (execution.Program, error) {

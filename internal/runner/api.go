@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const devOrigin = "http://127.0.0.1:8081"
@@ -144,7 +145,11 @@ func (a *api) post(ctx context.Context, route, bearer string, payload, output an
 	if output == nil {
 		return true, nil
 	}
-	if err := decode(response.Body, 32*1024, output); err != nil {
+	limit := int64(32 * 1024)
+	if route == "/drafts" {
+		limit = 4 * 1024 * 1024
+	}
+	if err := decode(response.Body, limit, output); err != nil {
 		return false, errors.New("invalid API response")
 	}
 	return true, nil
@@ -152,7 +157,7 @@ func (a *api) post(ctx context.Context, route, bearer string, payload, output an
 
 func decode(reader io.Reader, limit int64, output any) error {
 	raw, err := io.ReadAll(io.LimitReader(reader, limit+1))
-	if err != nil || int64(len(raw)) > limit {
+	if err != nil || int64(len(raw)) > limit || !utf8.Valid(raw) {
 		return errors.New("invalid or oversized JSON")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
