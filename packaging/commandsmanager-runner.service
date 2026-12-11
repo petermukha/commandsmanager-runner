@@ -1,0 +1,25 @@
+[Unit]
+Description=Commands Manager Runner
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=commandsmanager-runner
+Group=commandsmanager-runner
+StateDirectory=commandsmanager-runner
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/local/bin/commandsmanager-runner --state-dir /var/lib/commandsmanager-runner run
+Restart=on-failure
+RestartSec=10s
+RestartPreventExitStatus=2
+TimeoutStopSec=15s
+KillMode=control-group
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
