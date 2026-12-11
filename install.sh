@@ -213,4 +213,5 @@ systemctl daemon-reload
 systemctl enable --now commandsmanager-runner.service || die "could not start the service. Check journalctl -u commandsmanager-runner."
 systemctl is-active --quiet commandsmanager-runner.service || die "the service is inactive. Check journalctl -u commandsmanager-runner."
 systemctl --no-pager --lines=0 status commandsmanager-runner.service
+progress "The systemd service is running. Ask the workspace Owner to confirm that this Runner is online with a recent API contact."
 progress "After the workspace Owner assigns actions, review them with sudo cm-runner actions review."

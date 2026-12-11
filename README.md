@@ -17,7 +17,7 @@ The Unix `execution` package can be used independently of the service and its au
 
 ## Install and review
 
-Follow the [installation guide](docs/INSTALL.md) to install a pinned release, enroll and start the systemd service. Ask a workspace Owner to assign exact action revisions to your Runner. Review them in a terminal.
+Follow the [installation guide](docs/INSTALL.md) to install a pinned release, enroll and start the systemd service. A workspace Owner can assign up to 16 exact action revisions per Runner. Review them in a terminal.
 
 ```sh
 sudo cm-runner actions review
@@ -54,7 +54,9 @@ sudo cm-runner actions revoke --action "$ACTION_ID"
 sudo cm-runner history
 ```
 
-Supported shells are `/bin/sh` and `/bin/bash` when installed. Use local UTF-8 scripts of at most 32 KiB. Changes to script bytes or settings require review and explicit reapproval. Revocation prevents a future launch. Use job cancellation or stop the service to end a running action. If an approval report includes a server revision that is no longer available, the Runner clears the server's reported list. Reconcile the stale local entries to restore discovery. The Runner never substitutes a newer revision.
+Supported shells are `/bin/sh` and `/bin/bash` when installed. Use local UTF-8 scripts of at most 32 KiB. Changes to script bytes, settings or revision require explicit reapproval. Revocation prevents a future launch. Use job cancellation or stop the service to end a running action.
+
+The Runner reports current assignments that match an exact local approval and still pass local script and settings checks. It refreshes the report about once a minute while idle and connected. Removed or stale assignments drop out of the report without affecting unrelated approvals, local copies or job history.
 
 ## Job recovery
 

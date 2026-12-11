@@ -9,9 +9,23 @@ sudo sh ./install.sh --version v1.2.3 \
   --key-sha256 "$TRUSTED_KEY_SHA256" --api "$API_ORIGIN"
 ```
 
-Ask a workspace Owner to register the Runner and issue an enrollment code. Enter it at the hidden terminal prompt. The installer enables and starts the service after enrollment and displays systemd status. An expired or lost enrollment response requires the Owner to revoke the old identity and issue a new credential. If enrollment had already completed, preserve the old local state and enroll the replacement into fresh state.
+Ask a workspace Owner to register the Runner and issue an enrollment code. Enter it at the hidden terminal prompt. The installer enables and starts the service after enrollment and displays systemd status. Confirm ongoing API connectivity with the workspace Owner by checking that the Runner appears online with a recent last-contact time. If contact does not appear, inspect the service log with `sudo journalctl -u commandsmanager-runner`.
 
 Repeat the same command to recover a partially completed install or start an existing enrollment. Installed files must match the verified release. The service account, identity, approvals and journal are retained.
+
+## Recover a revoked enrollment
+
+If the log reports a rejected Runner credential, ask the workspace Owner to confirm its status. An expired code or lost enrollment response also requires the Owner to revoke the unused registration and issue a replacement code.
+
+For a revoked enrolled identity, stop the unit and reconcile any unknown launches before replacing it. Move the entire state directory into a private root-owned archive and retain it with its job history. Use a fresh registration and rerun the verified installer so it creates fresh state and prompts for the new code.
+
+```sh
+sudo systemctl disable --now commandsmanager-runner.service &&
+archive=$(sudo mktemp -d /var/lib/commandsmanager-runner.revoked.XXXXXX) &&
+sudo mv /var/lib/commandsmanager-runner "$archive/state"
+```
+
+Ask the Owner to assign actions to the replacement Runner, then review and approve them locally. Keep the archived identity, approvals and journal together for reconciliation.
 
 ## Verify the release independently
 

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -113,6 +114,8 @@ func TestInterruptedDeliveryAndAuthorization(t *testing.T) {
 	var lease string
 	client := worker(t, state, func(req *http.Request) (*http.Response, error) {
 		switch filepath.Base(req.URL.Path) {
+		case "drafts":
+			return assignedDrafts()
 		case "approvals":
 			return envelope(204, nil)
 		case "poll":
@@ -134,6 +137,8 @@ func TestInterruptedDeliveryAndAuthorization(t *testing.T) {
 	var job Job
 	interrupted := worker(t, state, func(req *http.Request) (*http.Response, error) {
 		switch filepath.Base(req.URL.Path) {
+		case "drafts":
+			return assignedDrafts()
 		case "approvals":
 			return envelope(204, nil)
 		case "poll":
@@ -230,6 +235,8 @@ func TestRejectInvalidActionAndPermits(t *testing.T) {
 			authorized := false
 			client := worker(t, state, func(req *http.Request) (*http.Response, error) {
 				switch filepath.Base(req.URL.Path) {
+				case "drafts":
+					return assignedDrafts()
 				case "approvals":
 					return envelope(204, nil)
 				case "poll":
@@ -282,6 +289,8 @@ func TestRunningCancellationAndLeaseLoss(t *testing.T) {
 			var claimed Job
 			client := worker(t, state, func(req *http.Request) (*http.Response, error) {
 				switch filepath.Base(req.URL.Path) {
+				case "drafts":
+					return assignedDrafts()
 				case "approvals":
 					return envelope(204, nil)
 				case "poll":
@@ -335,7 +344,7 @@ func TestRunningCancellationAndLeaseLoss(t *testing.T) {
 	}
 }
 
-func TestLocalProtectionAndStaleReports(t *testing.T) {
+func TestLocalProtection(t *testing.T) {
 	state, script, dir := fixture(t, "printf synthetic")
 	if _, err := state.Approve(testAction, script, "sh", dir, 10); err != nil {
 		t.Fatal(err)
@@ -364,22 +373,222 @@ func TestLocalProtectionAndStaleReports(t *testing.T) {
 	if err := os.Chmod(filepath.Join(state.dir, "identity.json"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	var sizes []int
-	client := worker(t, state, func(req *http.Request) (*http.Response, error) {
-		body := readPayload[struct {
-			Actions []ActionRef `json:"actions"`
-		}](t, req)
-		sizes = append(sizes, len(body.Actions))
-		if len(body.Actions) > 0 {
-			return envelope(409, nil)
+}
+
+func assignedDrafts(drafts ...Draft) (*http.Response, error) {
+	if drafts == nil {
+		drafts = []Draft{}
+	}
+	return envelope(200, draftBatch{testIdentity.WorkspaceID, testIdentity.RunnerID, drafts})
+}
+
+type approvalsRequest struct {
+	Actions []ActionRef `json:"actions"`
+}
+
+func TestApprovalReportsRetryCurrentAssignments(t *testing.T) {
+	state, script, dir := fixture(t, "printf first")
+	other := ActionRef{strings.Repeat("2", 32), strings.Repeat("3", 64)}
+	secondFile := filepath.Join(dir, "second.sh")
+	if err := os.WriteFile(secondFile, []byte("printf second"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for ref, file := range map[ActionRef]string{testAction: script, other: secondFile} {
+		if _, err := state.Approve(ref, file, "sh", dir, 10); err != nil {
+			t.Fatal(err)
 		}
-		return envelope(204, nil)
+	}
+	first := reviewDraft(strings.Repeat("1", 32), testAction, "printf first")
+	second := reviewDraft(strings.Repeat("2", 32), other, "printf second")
+	newer := first
+	newer.Revision = strings.Repeat("8", 64)
+	changed := "printf updated"
+	newer.Script = &changed
+	catalog := []Draft{first, second}
+	var reports [][]ActionRef
+	var polls int
+	conflicts := 0
+	client := worker(t, state, func(req *http.Request) (*http.Response, error) {
+		switch filepath.Base(req.URL.Path) {
+		case "drafts":
+			readPayload[struct{}](t, req)
+			return assignedDrafts(catalog...)
+		case "approvals":
+			refs := readPayload[approvalsRequest](t, req).Actions
+			reports = append(reports, refs)
+			if conflicts > 0 {
+				conflicts--
+				catalog = []Draft{newer, second}
+				return envelope(http.StatusConflict, nil)
+			}
+			return envelope(http.StatusNoContent, nil)
+		case "poll":
+			polls++
+			return envelope(http.StatusNoContent, nil)
+		default:
+			t.Fatal("unexpected request")
+			return nil, nil
+		}
 	})
-	if err := client.publishApprovals(context.Background()); err != nil || len(sizes) != 2 || sizes[0] != 1 || sizes[1] != 0 {
-		t.Fatalf("unexpected replace-all behavior: %v %v", sizes, err)
+	ctx := context.Background()
+	if err := client.publishApprovals(ctx); err != nil || len(reports) != 1 ||
+		!slices.Equal(client.approvalSnapshot, []ActionRef{other, testAction}) {
+		t.Fatalf("initial report failed: %v, %v", reports, err)
 	}
-	list, err := state.Actions()
-	if err != nil || len(list) != 1 || list[0].ActionRef != testAction {
-		t.Fatal("stale report modified local approval")
+
+	client.nextApprovals = time.Time{}
+	conflicts = 1
+	if err := client.publishApprovals(ctx); err != nil || len(reports) != 3 ||
+		!slices.Equal(reports[1], []ActionRef{other, testAction}) ||
+		!slices.Equal(reports[2], []ActionRef{other}) ||
+		!slices.Equal(client.approvalSnapshot, []ActionRef{other}) {
+		t.Fatalf("refresh failed to preserve the unrelated action: %v, %v", reports, err)
 	}
+	if err := client.publishApprovals(ctx); err != nil || len(reports) != 3 {
+		t.Fatalf("successful filtered report was not cached: %v, %v", reports, err)
+	}
+
+	// Editing a local executable invalidates its report. Persistent conflicts
+	// are bounded, leave the last accepted snapshot intact and allow polling.
+	if err := os.WriteFile(secondFile, []byte("printf modified"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	conflicts = 3
+	client.nextApprovals = time.Time{}
+	if err := client.step(ctx); err != nil || len(reports) != 5 || polls != 1 ||
+		!slices.Equal(client.approvalSnapshot, []ActionRef{other}) {
+		t.Fatalf("failed reports disrupted polling or replaced the cache: %v, %v", reports, err)
+	}
+	conflicts = 0
+	if err := client.publishApprovals(ctx); err != nil || len(reports) != 6 ||
+		reports[5] == nil || len(reports[5]) != 0 || len(client.approvalSnapshot) != 0 {
+		t.Fatalf("changed local script remained reported: %v, %v", reports, err)
+	}
+	approvals, err := state.approvals()
+	if err != nil || len(approvals) != 2 || approvals[testAction.ActionID].ActionRef != testAction {
+		t.Fatalf("synchronization changed local approvals: %v, %v", approvals, err)
+	}
+}
+
+func TestAssignedApprovalIsolationAcrossRestart(t *testing.T) {
+	state, script, dir := fixture(t, "printf first")
+	other := ActionRef{strings.Repeat("2", 32), strings.Repeat("3", 64)}
+	secondFile := filepath.Join(dir, "second.sh")
+	if err := os.WriteFile(secondFile, []byte("printf second"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for ref, file := range map[ActionRef]string{testAction: script, other: secondFile} {
+		if _, err := state.Approve(ref, file, "sh", dir, 10); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := reviewDraft(strings.Repeat("1", 32), testAction, "printf first")
+	second := reviewDraft(strings.Repeat("2", 32), other, "printf second")
+	catalog := []Draft{first, second}
+
+	var reported []ActionRef
+	var queued *ActionRef
+	var claim Job
+	transport := func(req *http.Request) (*http.Response, error) {
+		switch filepath.Base(req.URL.Path) {
+		case "drafts":
+			return assignedDrafts(catalog...)
+		case "approvals":
+			refs := readPayload[approvalsRequest](t, req).Actions
+			for _, ref := range refs {
+				if !slices.ContainsFunc(catalog, func(draft Draft) bool {
+					return draft.Status != "stale" && draft.ActionRef == ref
+				}) {
+					return envelope(http.StatusConflict, nil)
+				}
+			}
+			reported = refs
+			return envelope(http.StatusNoContent, nil)
+		case "poll":
+			if queued == nil {
+				return envelope(http.StatusNoContent, nil)
+			}
+			claim = sampleJob(readPayload[leaseRequest](t, req).LeaseID)
+			claim.ID, claim.ActionRef = newLease(), *queued
+			queued = nil
+			return envelope(http.StatusOK, claim)
+		case "authorize":
+			return envelope(http.StatusOK, authorization(claim, 15))
+		case "report":
+			report := readPayload[reportBody](t, req)
+			if report.Status == "running" {
+				running := authorization(claim, 30)
+				running.Status, running.StartAuthorized = "running", nil
+				return envelope(http.StatusOK, running)
+			}
+			return envelope(http.StatusOK, terminal(claim, report.Result))
+		default:
+			t.Fatal("unexpected request")
+			return nil, nil
+		}
+	}
+	client := worker(t, state, transport)
+	sync := func(want ...ActionRef) {
+		t.Helper()
+		client.nextApprovals = time.Time{}
+		if err := client.publishApprovals(context.Background()); err != nil || !slices.Equal(reported, want) {
+			t.Fatalf("remote approvals: got %v, want %v (%v)", reported, want, err)
+		}
+	}
+	run := func(ref ActionRef, output string) {
+		t.Helper()
+		if !slices.Contains(reported, ref) {
+			t.Fatalf("action %v was unavailable for remote execution", ref)
+		}
+		queued = &ref
+		if err := client.step(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		history := client.data.History
+		if len(history) == 0 {
+			t.Fatal("job was not recorded")
+		}
+		entry := history[len(history)-1]
+		if entry.JobID != claim.ID || entry.ActionRef != ref || entry.Status != "succeeded" || entry.Output.Stdout != output {
+			t.Fatalf("unexpected job result: %+v", entry)
+		}
+	}
+	sync(other, testAction)
+	run(testAction, "first")
+	run(other, "second")
+
+	stale := first
+	stale.Status, stale.Script = "stale", nil
+	catalog = []Draft{stale, second}
+	sync(other)
+	run(other, "second")
+	catalog = []Draft{second}
+	sync(other)
+	run(other, "second")
+
+	revised := ActionRef{testAction.ActionID, strings.Repeat("9", 64)}
+	catalog = []Draft{reviewDraft(strings.Repeat("3", 32), revised, "printf revised"), second}
+	sync(other)
+	if err := os.WriteFile(script, []byte("printf revised"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := state.Approve(revised, script, "sh", dir, 10); err != nil {
+		t.Fatal(err)
+	}
+	sync(other, revised)
+	run(revised, "revised")
+
+	history := slices.Clone(client.data.History)
+	catalog = []Draft{second}
+	client = worker(t, state, transport)
+	sync(other)
+	if !slices.EqualFunc(client.data.History, history, func(a, b HistoryEntry) bool {
+		return a.JobID == b.JobID && a.ActionRef == b.ActionRef && a.Status == b.Status && a.Output == b.Output
+	}) {
+		t.Fatal("restart changed execution history")
+	}
+	if list, err := state.approvals(); err != nil || list[revised.ActionID].ActionRef != revised {
+		t.Fatal("unassignment removed a local approval")
+	}
+	run(other, "second")
 }
