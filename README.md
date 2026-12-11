@@ -4,7 +4,7 @@ Commands Manager Runner is a Linux service for executing parameterless, locally 
 
 ## Build and test
 
-Use Go 1.26 or newer. The Runner has no external Go module dependencies.
+Use Go 1.26 or newer.
 
 ```sh
 go build -o commandsmanager-runner ./cmd/commandsmanager-runner
@@ -13,7 +13,7 @@ go vet ./...
 go mod verify
 ```
 
-The Unix `execution` package can be used independently of the service and its authorization logic. It inherits the caller environment when none is provided and removes Unix shell startup file variables. See [SECURITY.md](SECURITY.md) for the trust model.
+The [execution package](execution/README.md) runs locally authorized scripts on Linux, Windows and macOS without the Runner service. See [SECURITY.md](SECURITY.md) for the Runner trust model.
 
 ## Install and review
 

@@ -170,20 +170,12 @@ func (p Program) StartBefore(parent context.Context, deadline time.Time) (*Proce
 		return nil, errors.New("prepare the script before starting it")
 	}
 	ctx, cancel := context.WithTimeout(parent, p.options.Timeout)
-	cmd := shellCommand(p.shell, p.options.Directory, p.options.Environment)
-	source, sourceWriter, err := os.Pipe()
-	if err != nil {
-		cancel()
-		return nil, errors.New("could not open the script pipe")
-	}
-	defer source.Close()
-	cmd.ExtraFiles = []*os.File{source}
+	cmd := shellCommand(p.shell, p.options)
 	// Separate pipes let us reap the shell and terminate its descendants even
 	// when a child keeps a pipe open after the shell exits.
 	stdout, stdoutWriter, err := os.Pipe()
 	if err != nil {
 		cancel()
-		sourceWriter.Close()
 		return nil, errors.New("could not open the stdout pipe")
 	}
 	stderr, stderrWriter, err := os.Pipe()
@@ -191,37 +183,19 @@ func (p Program) StartBefore(parent context.Context, deadline time.Time) (*Proce
 		cancel()
 		stdout.Close()
 		stdoutWriter.Close()
-		sourceWriter.Close()
 		return nil, errors.New("could not open the stderr pipe")
 	}
 	cmd.Stdout, cmd.Stderr = stdoutWriter, stderrWriter
 	started := time.Now()
-	var cleanup func() error
-	switch {
-	case ctx.Err() != nil:
-		err = ctx.Err()
-	case !deadline.IsZero() && !time.Now().Before(deadline):
-		err = context.DeadlineExceeded
-	default:
-		cleanup, err = startTree(cmd)
-	}
+	cleanup, err := p.startTree(ctx, cancel, deadline, cmd)
 	stdoutWriter.Close()
 	stderrWriter.Close()
 	if err != nil {
 		cancel()
 		stdout.Close()
 		stderr.Close()
-		sourceWriter.Close()
 		return nil, err
 	}
-	go func() {
-		defer sourceWriter.Close()
-		if ctx.Err() != nil || (!deadline.IsZero() && !time.Now().Before(deadline)) {
-			cancel()
-			return
-		}
-		_, _ = io.WriteString(sourceWriter, p.options.Script)
-	}()
 	process := &Process{done: make(chan struct{}), output: &capture{remaining: p.options.OutputLimit}}
 	var readers sync.WaitGroup
 	for _, pipe := range []struct {
@@ -233,11 +207,18 @@ func (p Program) StartBefore(parent context.Context, deadline time.Time) (*Proce
 			_, _ = io.Copy(stream{process.output, pipe.buffer}, pipe.reader)
 		})
 	}
-	go func() {
-		process.finish(ctx, cancel, cmd, cleanup, started, &readers, stdout, stderr)
-		sourceWriter.Close()
-	}()
+	go process.finish(ctx, cancel, cmd, cleanup, started, &readers, stdout, stderr)
 	return process, nil
+}
+
+func checkStart(ctx context.Context, deadline time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
 }
 
 func (p *Process) finish(ctx context.Context, cancel context.CancelFunc, cmd *exec.Cmd, cleanup func() error,
